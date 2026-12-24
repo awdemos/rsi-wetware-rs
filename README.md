@@ -1,267 +1,184 @@
-<h1 align="center">wetware (Rust) — RSI fork</h1>
+# wetware (Rust) with a recursive self-improvement loop
 
-<p align="center">
-  <strong>A general-purpose recursive self-improvement loop with a real fly brain.</strong><br />
-  Hand the loop any fixed system and a task, and it teaches itself to use that
-  system better across generations: search, curricula, gated adaptation, and a
-  persistent memory of what worked that each run inherits — the L1–L5 ladder
-  from <em>The Last AI Built by Humans</em>, fully observable. The fixed system
-  here is the only complete brain wiring ever mapped (a larval fruit fly's; the
-  animal is never edited). The first benchmark is handwritten digits. Both are
-  incidental — swap either, and the loop is unchanged.
-</p>
+A fixed larval fruit fly connectome (2952 neurons) is used as a reservoir, and only a thin linear readout on top of it is ever trained. Around that fixed system this repository adds a search and evaluation loop that tunes the harness, reshapes the training data, adapts the readout online under drift, and keeps a record of past winners so later runs start from better settings.
 
-> **Why these demos?** They're the cheapest stage where the loop's behavior is
-> unambiguous: a fixed brain that demonstrably computes (10% baseline → 92.8%)
-> with real tuning headroom for a linear readout. The subject of this repo is
-> not the task — it's the loop. Anything that fits behind an `Evaluator` works:
-> L1–L5, the bank, and the observability are task-agnostic.
+This is a Rust crate named `wetware` (edition 2024). It builds on the Python [`wetware`](https://github.com/Roxx0x/wetware) package and the earlier Rust port [awdemos/wetware-rs](https://github.com/awdemos/wetware-rs); the loop described below is the part added here.
 
-A fork of [awdemos/wetware-rs](https://github.com/awdemos/wetware-rs) (itself a
-Rust port of the Python `wetware` package).
+## What it does
 
+Reservoir computing means driving a fixed recurrent network with your input, recording how each unit responds over time, and fitting a linear layer to read the answer back out. Nothing in the recurrent network changes. In this repo the recurrent network is the published larval *Drosophila* (fruit fly) connectome: 2952 neurons and roughly 110,000 connections, mapped at synapse resolution.
 
-## What's added in this fork
+Two tasks ship with it:
+
+| task | what the reservoir does | rough result |
+|---|---|---|
+| `digits` | read 8x8 handwritten digits | about 90 percent accuracy, against a 10 percent baseline |
+| `timeseries` | predict a nonlinear series (NARMA style) | roughly twice as good as predicting the mean |
+
+Exact accuracy moves by about a percent depending on the random seed used to assign excitatory/inhibitory (E/I) signs, so treat the figures above as approximate.
+
+## The loop (L1 to L5)
+
+The loop is labelled L1 to L5 after the ladder described in the essay *The Last AI Built by Humans*. In this repository the levels mean:
+
+| level | what it changes |
+|---|---|
+| L1 | the harness knobs (random search) |
+| L2 | where the search looks (search distribution) |
+| L3 | what the learner trains on (training weighting) |
+| L4 | how the readout adapts after training (online adaptation) |
+| L5 | what later runs inherit (experience bank) |
 
 | piece | file | level |
 |---|---|---|
-| `optimize <task>` — the improvement loop | `src/rsi/optimize.rs` | L1–L5 |
-| `adapt` — online adaptation under drift, naive vs gated | `src/rsi/adapt.rs` | L4 |
-| `bank` — the experience bank and its derived policy | `src/rsi/bank.rs` | L5 |
-| unified verifier: seeded shuffles, val-only search, one-shot test | `src/rsi/evaluate.rs` | — |
-| event stream (JSONL + stderr) for every loop decision | `src/rsi/observe.rs` | — |
+| `optimize <task>`, the improvement loop | `src/rsi/optimize.rs` | L1 to L5 |
+| `adapt`, online adaptation under drift, naive vs gated | `src/rsi/adapt.rs` | L4 |
+| `bank`, the experience bank and its derived policy | `src/rsi/bank.rs` | L5 |
+| unified verifier: seeded shuffles, validation-only search, one-shot test | `src/rsi/evaluate.rs` | none |
+| event stream (JSONL plus stderr) for every loop decision | `src/rsi/observe.rs` | none |
 | weighted ridge, online RLS readout, retention gate | `src/rsi/learn.rs` | L3/L4 |
-| the editable surface (search space) | `src/rsi/config.rs` | — |
+| the editable surface (search space) | `src/rsi/config.rs` | none |
 
-### The loop
+JSONL here means comma-separated JSON lines, one record per line. RLS means recursive least squares, an online update rule for a linear fit.
 
-```console
-$ wetware optimize digits --budget 16 --level l5 --log run.jsonl
-```
+- **L1** runs a seeded random search over the harness knobs (`spectral_radius`, `leak`, `ridge`, `input_scale`, `inhibitory_fraction`, `seed`). The spectral radius is the largest magnitude eigenvalue of the wiring matrix and controls how long activity persists; two knobs the earlier demo did not expose are plumbed through `FeatParams` in `src/tasks/digits.rs`.
+- **L2** takes over where to search: each round samples from the top quartile of everything tried so far, and diagnostics (generalization gap raises ridge, underfitting asks for more dynamics, stagnation triggers uniform re-exploration) are emitted as events.
+- **L3** takes over what to learn from: the training pool is reweighted toward what the readout actually misses, using training confusions and per-class validation errors, and the best weighting is re-validated before it is kept.
+- **L4** rehearses deployment: a drifting stream (digits 0 to 4, then 5 to 9) adapts the readout online by recursive least squares. The naive readout keeps every update; the gated one only persists a change that beats the accepted readout on a fixed validation set. Rollbacks are logged as events rather than silent state loss.
+- **L5** is inheritance: accepted champions are appended to an experience bank (default `~/.cache/wetware/rsi-bank.jsonl`), and the top quartile of the bank defines a policy, a warm-start distribution that shapes where the next run begins. The policy carries a version, and runs record which version they built on.
 
-- **L1** executes a seeded random search over the harness knobs (`spectral_radius`,
-  `leak`, `ridge`, `input_scale`, `inhibitory_fraction`, `seed`) — the two knobs
-  the stock demo never exposed are plumbed through (`tasks/digits.rs` `FeatParams`).
-- **L2** takes over *where to search*: each round's distribution is the top
-  quartile of everything so far, with diagnostics (generalization gap → ridge up,
-  underfit → more dynamics, stagnation → uniform re-exploration) emitted as events.
-- **L3** takes over *what to learn from*: the train pool is reweighted toward
-  what the learner actually misses (train confusions + per-class validation
-  errors), and the best weighting is re-validated before it is retained.
-- **L4** rehearses deployment: a drifting stream (digits 0–4, then 5–9) adapts a
-  readout online by recursive least squares. The naive readout keeps every
-  update; the gated one only persists a change that beats the accepted readout
-  on a fixed validation set — rollbacks are events, not silent state loss.
-- **L5** is inheritance: every accepted champion is appended to an experience
-  bank (`~/.cache/wetware/rsi-bank.jsonl`), and the bank's top quartile defines
-  a *policy* — a warm-start distribution that shapes where the next run begins.
-  The policy is versioned; runs state which version they built on.
+## Verification discipline
 
-### Verification discipline (fixed infrastructure, not a level)
+This is fixed infrastructure rather than a level:
 
-- Trials are scored on a validation split; the test set is touched **once**,
-  at final acceptance. Splits are seeded shuffles — the digits CSV is
-  class-grouped, so row-order splits are an exploit surface for a search loop.
-- Acceptance is by **median validation over several seeds** (the ±1% RNG wobble
-  documented upstream is the seed-cherry-picking hazard in miniature;
-  `--verify-seeds` controls it).
-- Every decision — trials, diagnostics, curriculum focus, adaptations,
-  rollbacks, policy loads/updates — is an event: human line on stderr, JSONL
-  with `--log`. The loop's full trajectory is inspectable after the fact.
+- Trials are scored on a validation split. The test set is touched once, at final acceptance. Splits are seeded shuffles, because the digits CSV is grouped by class and row-order splits would be an easy thing for a search loop to exploit.
+- Acceptance uses the median validation score over several seeds, which limits seed cherry-picking. `--verify-seeds` controls how many.
+- Every decision, including trials, diagnostics, curriculum focus, adaptations, rollbacks and policy loads or updates, is written as an event: a human-readable line on stderr, and JSONL when you pass `--log`.
 
-### Try it
+## Prerequisites
+
+- A Rust toolchain new enough for edition 2024, which means Rust 1.85 or later.
+- Network access on first use of the real tasks: `wetware download` fetches and caches the connectome, and the `digits` task fetches its small dataset once.
+- No network needed for `--sample` runs, which use a small synthetic network with similar statistics instead of the real connectome.
+
+## Build and install
+
+From a checkout of this repository:
 
 ```console
 cargo build --release
-wetware --sample optimize timeseries --level l5 --budget 12   # offline
-wetware optimize digits --level l5 --budget 12                # the real brain
-wetware adapt                                                 # L4 drift demo
-wetware bank                                                  # what's been retained
-```
-
-### Known issues & limits
-
-**Scale.** This loop is built and verified for single-machine runs. Pushing it to
-a fleet (or "hundreds of GPUs") changes which parts matter:
-
-- *Trials scale linearly; the loop doesn't.* L1 evaluations are independent and
-  embarrassingly parallel, but L2 rounds, L3 rounds, L4 streams, and L5
-  generations are dependency chains — wall-clock ends up dominated by the
-  sequential tail. The workload is also sequential-latency bound, not FLOP
-  bound: one GPU can batch the connectome recurrence across thousands of images,
-  but the RLS stream is ~8.7M FLOPs *per sample, in order*, with a ~70MB `P`
-  matrix per adapter (×2 for candidate+accepted, plus a full clone per
-  rollback). GPUs would mostly idle; a CPU fleet is the honest hardware.
-- *The verifier becomes the bottleneck and the target.* Median-over-seeds kills
-  RNG cherry-picking, not split-fitting: at 100k+ trials the validation set
-  becomes the adaptively-queried surface (the survey's reliable-verification
-  problem, one level down from test). Mitigation — rotating/nested validation,
-  growing the val set with search depth — is not implemented.
-- *The bank and event stream assume one writer.* Append-only JSONL with
-  per-event flush is a single-node design: concurrent runs race on version
-  bumps and inherit stale policies, and the JSONL volume (GBs per run at fleet
-  scale) needs sampling/aggregation, not `flush()` per event.
-
-**Failure modes that only appear at scale** (all currently unhandled):
-
-- *Policy homogenization* — every worker warm-starts from the same top-quartile
-  center, so the meta-population clusters in one region and loses diversity.
-  Islands/demes with periodic exchange would fix it.
-- *Bank pollution* — `champion_fallback` retains flat rounds as anchor-valued
-  entries; thousands of flat runs make the derived policy mushy.
-- *No retirement* — the bank is append-only with no eviction (the Library Drift
-  problem: unbounded accumulation silently degrades retrieval), and curriculum
-  judgments come from the readout's own errors, so experience corruption
-  compounds across generations.
-- *Rule exploitation* — the diagnostics thresholds become part of the
-  optimization surface once search pressure is high enough to find them.
-- *Unvalidated policy* — champions are gated by median-over-seeds, but the
-  policy itself is never validated; A/B policy-warm-start vs uniform under
-  matched budgets (autonomy attribution) is future work.
-
-**Ceiling.** A fixed 2952-neuron reservoir with a linear readout has bounded
-expressiveness: massive search approaches that asymptote and flatlines. What
-wouldn't flatline is the L5 recursion itself — but only with the missing
-discipline above (retirement, policy validation, population structure).
-
-New dependencies: `serde`, `serde_json` (structured event/bank records).
-Everything else is unchanged from upstream.
-
----
-
-*Original README follows.*
-
-
-This is a Rust port of the Python [`wetware`](https://github.com/Roxx0x/wetware) package. Same brain,
-same math, same CLI — a library plus a `wetware` binary.
-
-## What this is
-
-In 2023 scientists finished the first synapse-resolution wiring diagram of an entire animal brain — the larval fruit fly. **2952 neurons, ~110,000 connections, every one mapped.** It's public.
-
-`wetware` takes that brain, freezes it, and uses it as a computer.
-
-The trick is reservoir computing: a fixed recurrent network can do real computation if you feed signals in and train a thin linear layer to read the activity back out. So we drive the fly's actual wiring with input, and train a one-layer readout on top. **The brain is never modified — you can't edit an animal's connectome — only the readout learns.**
-
-And it works:
-
-```
-$ wetware run digits
-{
-  "task": "digits",
-  "accuracy": 0.93,               # a real fly brain reading handwritten digits
-  "baseline_accuracy": 0.0988,
-  "test_n": 597,
-  "neurons": 2952
-}
-```
-
-That ~93% is the fly's brain, wired as nature left it, reading handwriting it has never seen — with only a linear readout trained on top. (The exact figure varies by ~1% with the RNG used for the assigned E/I signs, since numpy's PCG64 is not bit-reproducible here.)
-
-## Quickstart
-
-```
-git clone https://github.com/Roxx0x/wetware   # the Python original
-# this port: build from this directory
 cargo install --path .
+cargo test            # offline, on the synthetic sample
 ```
 
+## Usage
+
+Offline first, so you can check the build without downloading anything:
+
+```console
+wetware --sample info
+wetware --sample run digits
+wetware --sample optimize timeseries --level l5 --budget 12
 ```
-wetware download              # fetch + cache the connectome
+
+Then the real connectome:
+
+```console
+wetware download              # fetch and cache the connectome (needs network)
 wetware info                  # neurons, connections, density
-wetware run digits            # read handwriting on the real brain
-wetware run timeseries        # predict the future on the real brain
-wetware --sample run digits   # offline synthetic stand-in, no download
+wetware run digits            # read handwriting on the real connectome
+wetware run timeseries        # predict a series on the real connectome
+wetware optimize digits --budget 16 --level l5 --log run.jsonl
+wetware adapt                 # L4 drift demo
+wetware bank                  # what has been retained so far
 ```
+
+`optimize`, `adapt` and `bank` on the real tasks need the connectome cached first. `bank` only reads the bank file, so it works offline once at least one run has written to it.
 
 As a library:
 
 ```rust
 use wetware::tasks::{digits, timeseries};
 
-let brain = wetware::load()?;                              // downloads the real fly brain once (~1 MB), then instant
-println!("{:?}", digits::demo(&brain, &Default::default()));    // ~93%
-println!("{:?}", timeseries::demo(&brain, &Default::default())); // ~2x better than predict-the-mean
+let brain = wetware::load()?;   // downloads the connectome once, then cached
+println!("{:?}", digits::demo(&brain, &Default::default()));
+println!("{:?}", timeseries::demo(&brain, &Default::default()));
 # Ok::<(), wetware::WetwareError>(())
 ```
 
-> [!TIP]
-> No connectome download needed to kick the tyres: `--sample` runs everything on a small synthetic network with the same statistics (the `digits` task still fetches its small dataset once). But anything you publish should run on the real thing — `load()` — because the real thing is the entire point.
+There is also an example:
 
-## How it works
-
-1. **Load** the connectome as a weighted wiring matrix `W` (who connects to whom, by synapse count).
-2. **Fix it** — scale it to the echo-state regime and never touch it again. This is the brain.
-3. **Drive it** with your input and record how every neuron responds over time.
-4. **Train** a single linear readout (ridge regression, closed-form — no backprop) to turn that activity into an answer.
-
-Swap the task, keep the brain. That's what makes it universal: the same fixed brain reads digits, predicts a series, or — with a new readout — whatever you throw at it.
-
-## Layout
-
-| Python | Rust |
-|---|---|
-| `wetware/data.py` | `src/data.rs` — download/parse/cache the connectome (`.npz` compatible with the Python cache) + synthetic sample |
-| `wetware/reservoir.py` | `src/reservoir.rs` — echo-state dynamics on a CSR matrix |
-| `wetware/readout.py` | `src/readout.rs` — closed-form ridge regression |
-| `wetware/tasks/` | `src/tasks/` — `digits`, `timeseries` |
-| `wetware/cli.py` | `src/main.rs` — clap CLI, same subcommands and JSON output |
-| `tests/test_wetware.py` | `tests/wetware.rs` — same 7 tests, all offline on the sample |
-| `examples/read_digits.py` | `examples/read_digits.rs` |
-
-Differences from the Python, honestly:
-
-- **Digits data**: scikit-learn is Python-only, so the same `digits.csv.gz` sklearn bundles is downloaded once (small, cached) instead of imported.
-- **Spectral radius**: found by power iteration (like SciPy's `eigs(k=1)` fast path), with a full eigendecomposition as fallback. The NumPy-only Python path always did the slow dense solve.
-- **RNG**: ChaCha (`StdRng`) instead of numpy's PCG64 — same distributions, different draws, hence the ±1% accuracy wobble.
-
-## Performance
-
-Release build, real 2952-neuron connectome, this laptop:
-
-| command | time |
-|---|---|
-| `wetware run timeseries` | ~1.3 s |
-| `wetware run digits` | ~4 s |
-
-The heavy lifting is `faer` (linear algebra) with a hand-rolled CSR matvec for the recurrence.
-
-## Tasks
-
-| task | what the brain does | result on the real connectome |
-|---|---|---|
-| `digits` | read 8x8 handwritten digits | **~93%** accuracy (baseline 10%) |
-| `timeseries` | predict a nonlinear series (NARMA-style) | **~2x** better than predict-the-mean |
-
-Write your own: build `(inputs, targets)`, run them through a `Reservoir`, fit a `Readout`. Two objects, one closed-form solve.
-
-## The science
-
-This isn't a metaphor. Every piece is real and cited.
-
-- **The brain:** the complete larval *Drosophila* connectome — [Winding et al., *Science* 2023](https://www.science.org/doi/10.1126/science.add9330), the first whole-brain synaptic wiring diagram of any animal.
-- **The method:** connectome-as-reservoir / "Biological Processing Unit" — a fixed connectome core with a trained readout. See [Biological Processing Units (arXiv 2507.10951)](https://arxiv.org/pdf/2507.10951), [The Connectome of a Fly as a Computational Reservoir (ESA ACT)](https://www.esa.int/gsp/ACT/projects/fly_connectome/), and [the Drosophila connectome for time-series prediction (PMC)](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC12109256/).
-- **The recurrence:** echo-state networks — a fixed recurrent reservoir plus a linear readout is enough to compute, as long as the spectral radius keeps it in the echo-state regime.
-
-More in [docs/the-science.md](docs/the-science.md).
-
-## Honest about what it is
-
-- **It's the larval brain, not the 139k-neuron adult.** The larval connectome (2952 neurons) is the only *complete* brain wiring of an animal, and it runs on a laptop.
-- **The E/I signs are assigned, not measured.** The published all-to-all matrix is unsigned synapse *counts*; a fraction of neurons is assigned an inhibitory sign to give the reservoir usable dynamics. The wiring is the real measured connectome; the sign pattern is a modelling choice, disclosed here.
-- **This is reservoir computing, not "the fly thinking".** We use the brain's *wiring* as a fixed dynamical system and read it with an artificial linear layer. The claim is narrower and true: a real connectome, used as a reservoir, computes — and computes well.
-- **Weights are synapse counts.** Connection strength = number of synapses between two neurons, straight from the connectome.
-
-## Install and test
-
-```
-git clone https://github.com/awdemos/wetware-rs && cd wetware-rs
-cargo build --release
-cargo test            # offline, on the synthetic sample
-cargo run --release -- --sample run digits
+```console
 cargo run --release --example read_digits
 ```
 
+## How it works
+
+1. **Load** the connectome as a weighted wiring matrix `W`, where a weight is the number of synapses between two neurons.
+2. **Fix it.** Scale it into the echo-state regime, the setting where activity persists without exploding or dying out, and never modify it again.
+3. **Drive it** with your input and record every neuron's response over time.
+4. **Train** a single linear readout by ridge regression, a closed-form solve with no backpropagation.
+
+Swap the task, keep the reservoir. To add your own task, build `(inputs, targets)`, run them through a `Reservoir`, and fit a `Readout`.
+
+## Layout
+
+| Python (upstream) | Rust |
+|---|---|
+| `wetware/data.py` | `src/data.rs`, download, parse and cache the connectome (`.npz` compatible with the Python cache) plus the synthetic sample |
+| `wetware/reservoir.py` | `src/reservoir.rs`, echo-state dynamics on a CSR matrix (compressed sparse rows) |
+| `wetware/readout.py` | `src/readout.rs`, closed-form ridge regression |
+| `wetware/tasks/` | `src/tasks/`, `digits` and `timeseries` |
+| `wetware/cli.py` | `src/main.rs`, clap CLI with matching subcommands and JSON output |
+| `tests/test_wetware.py` | `tests/wetware.rs`, offline tests on the sample |
+| `examples/read_digits.py` | `examples/read_digits.rs` |
+
+The loop lives in `src/rsi/`, with integration tests in `tests/rsi.rs`, `tests/cli.rs` and `tests/wetware.rs`.
+
+Differences from the Python original:
+
+- **Digits data.** scikit-learn is Python-only, so the same `digits.csv.gz` that scikit-learn bundles is downloaded once and cached instead of imported.
+- **Spectral radius.** Found by power iteration, with a full eigendecomposition as fallback.
+- **Random numbers.** ChaCha (`StdRng`) instead of numpy's PCG64. Same distributions, different draws, which is the source of the roughly one percent accuracy variation.
+
+## Dependencies
+
+Declared in `Cargo.toml`: `clap` (CLI), `faer` (linear algebra), `flate2` and `zip` (decompression), `rand` and `rand_distr` (sampling), `serde` and `serde_json` (event and bank records), `ureq` (HTTP for downloads).
+
+## Performance
+
+Release build against the real 2952-neuron connectome on a single laptop: `wetware run timeseries` takes on the order of a second and `wetware run digits` a few seconds. The recurrence uses a hand-rolled CSR matrix-vector product on top of `faer`.
+
+## The science
+
+- **The connectome:** the complete larval *Drosophila* wiring diagram, [Winding et al., *Science* 2023](https://www.science.org/doi/10.1126/science.add9330), the first whole-brain synaptic wiring diagram of any animal.
+- **The method:** connectome as reservoir, sometimes called a Biological Processing Unit. See [Biological Processing Units (arXiv 2507.10951)](https://arxiv.org/pdf/2507.10951), [The Connectome of a Fly as a Computational Reservoir (ESA ACT)](https://www.esa.int/gsp/ACT/projects/fly_connectome/), and [the Drosophila connectome for time-series prediction (PMC)](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC12109256/).
+- **The recurrence:** echo-state networks, where a fixed recurrent reservoir plus a linear readout is enough to compute as long as the spectral radius keeps it in the echo-state regime.
+
+More in [docs/the-science.md](docs/the-science.md).
+
+## Limits and honest caveats
+
+- **It is the larval brain, not the adult.** The larval connectome has 2952 neurons and runs on a laptop.
+- **The E/I signs are assigned, not measured.** The published matrix is unsigned synapse counts, so a fraction of neurons is given an inhibitory sign to give the reservoir usable dynamics. The wiring is measured; the sign pattern is a modelling choice.
+- **This is reservoir computing, not the fly thinking.** The wiring is used as a fixed dynamical system and read out by an artificial linear layer.
+- **Weights are synapse counts.** Connection strength is the number of synapses between two neurons.
+
+### Current limits
+
+- **Scale.** The loop is built and verified for single-machine runs. L1 evaluations are independent and could be parallelized, but L2 rounds, L3 rounds, L4 streams and L5 generations are dependency chains, so wall clock is dominated by the sequential tail.
+- **The verifier becomes the target.** Median over seeds limits RNG cherry-picking, not validation-set fitting. At very high trial counts the validation set becomes the surface being queried adaptively. Rotating or nested validation is not implemented.
+- **Single writer.** The bank and event stream are append-only JSONL with a flush per event. Concurrent runs race on version bumps and can inherit stale policies, and the log volume grows quickly.
+- **No retirement.** The bank is append-only with no eviction, so accumulated entries degrade retrieval over time, and curriculum judgments come from the readout's own errors.
+- **Unvalidated policy.** Champions are gated by median over seeds, but the derived policy itself is never validated. An A/B comparison of warm-start versus uniform under matched budgets is future work.
+- **Bounded expressiveness.** A fixed 2952-neuron reservoir with a linear readout has a ceiling, and heavy search eventually approaches an asymptote.
+
+### Failure modes expected at scale, not implemented
+
+- **Policy homogenization.** Every worker warm-starting from the same top-quartile center would cluster the population; islands with periodic exchange would address it.
+- **Bank pollution.** Flat rounds retained as fallback entries would make the derived policy mushy over thousands of runs.
+- **Rule exploitation.** Once search pressure is high enough, the diagnostic thresholds themselves become part of the optimization surface.
+
 ## License
 
-MIT. It's a brain in a box — go build something strange.
+MIT. See `LICENSE`.

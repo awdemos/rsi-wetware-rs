@@ -1,12 +1,5 @@
 # wetware (Rust) with a recursive self-improvement loop
 
-<!-- product-intro-video -->
-<a href="https://github.com/awdemos/rsi-wetware-rs/releases/download/intro-video/awdemos-rsi-wetware-rs-intro.mp4?v=3"><img src="https://github.com/awdemos/rsi-wetware-rs/releases/download/intro-video/awdemos-rsi-wetware-rs-preview.gif?v=3" alt="Wetware RSI intro video preview (click for full video with sound)" width="100%"></a>
-
-<p align="center"><a href="https://github.com/awdemos/rsi-wetware-rs/releases/download/intro-video/awdemos-rsi-wetware-rs-intro.mp4?v=3">Watch or download the intro video with sound (MP4)</a> | <a href="https://github.com/awdemos/rsi-wetware-rs/releases/download/intro-video/awdemos-rsi-wetware-rs-poster.jpg?v=3">Poster image</a></p>
-<!-- /product-intro-video -->
-
-
 A fixed larval fruit fly connectome (2952 neurons) is used as a reservoir, and only a thin linear readout on top of it is ever trained. Around that fixed system this repository adds a search and evaluation loop that tunes the harness, reshapes the training data, adapts the readout online under drift, and keeps a record of past winners so later runs start from better settings.
 
 This is a Rust crate named `wetware` (edition 2024). It builds on the Python [`wetware`](https://github.com/Roxx0x/wetware) package and the earlier Rust port [awdemos/wetware-rs](https://github.com/awdemos/wetware-rs); the loop described below is the part added here.
